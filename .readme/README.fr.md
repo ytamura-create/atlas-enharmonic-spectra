@@ -106,14 +106,14 @@ Exemples :
 
 ```text
 fl012_C5.wav
-altofl018_conc-Cis5_writ-Fis5.wav
+altofl_reale-Cis5_writ-Fis5.wav
 basstrb045_F4_ovt-06_pos-I.wav
 ```
 
 Selon l'instrument, le nom de fichier peut contenir :
 
-- hauteur réelle (`conc-*`)
-- hauteur notée (`writ-*`)
+- hauteur réelle (`reale-*`; *suono reale*)
+- hauteur notée (`scrit-*`; *suono scritto*)
 - numéro d'harmonique (`ovt-*`)
 - position ou doigté (`pos-*`)
 - type de sourdine (`mute-*`)

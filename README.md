@@ -97,14 +97,14 @@ Examples:
 
 ```text
 fl012_C5.wav
-altofl018_conc-Cis5_writ-Fis5.wav
+altofl018_reale-Cis5_scrit-Fis5.wav
 basstrb045_F4_ovt-06_pos-I.wav
 ```
 
 Depending on the instrument, filenames may encode:
 
-- concert pitch (`conc-*`)
-- written pitch (`writ-*`)
+- concert pitch (`reale-*`; *suono reale*)
+- written pitch (`scrit-*`; *suono scritto*)
 - overtone number (`ovt-*`)
 - position or fingering (`pos-*`)
 - mute type (`mute-*`)

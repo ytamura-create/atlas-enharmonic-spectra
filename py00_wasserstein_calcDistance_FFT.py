@@ -1,42 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-wav群 -> スペクトル分布 -> 1次元Wasserstein距離行列(CDF積分方式)
+wav群 -> スペクトル分布 -> 1次元Wasserstein距離行列
 
-【この版の設計方針】 クラッシュしても「間違った結果が静かに混ざる」ことを構造的に無くす
+L1 / lbL1:
+    従来どおりCDF差の絶対値を積分してW1を計算する。
 
-旧版の問題:
-  * spectra.npy / file_info.csv / sha256_cache.json / distance_matrix_raw.* を
-    別々の時刻に書いていたため、クラッシュ後は「互いに食い違った世代」が残った。
-  * spectra.npy は毎回ゼロ埋めで作り直しており、書き込み途中で落ちると
-    「行数だけ合っていて後半がゼロ」のファイルが有効なキャッシュとして採用された。
-  * 距離キャッシュの有効性を、すでに今回の値で上書き済みのsha256_cache.jsonと
-    比較していたため、検証が実質的に常に通った。
-  * 距離計算の途中経過は保存されず、落ちるたびに全ペアをやり直しになった。
+L2 / lbL2:
+    離散スペクトル分布の分位点関数を用いてW2を厳密に計算する。
+    CDF差のL2ノルムではない。
 
-この版:
-  1. スペクトルは「wavのSHA256をファイル名にした1ファイル1スペクトル」で保存する。
-     (内容アドレス方式。位置(行番号)に依存しないので、ファイルを足す/消す/並べ替えても
-      古い行を取り違えようがない。ファイル数が増えても新規分だけ計算する。)
-  2. 距離のキャッシュは distance_state.npz 1ファイルだけ。
-     中身 = (各行のSHA256, 距離行列D, 各要素が計算済みかのvalidマスク, 計算条件)。
-     行列と「それが何の内容に対する値か」が同じファイルに入っているので食い違わない。
-     計算途中でも定期的に保存するので、落ちても続きから再開できる。
-  3. 書き込みは全て 一時ファイル -> fsync -> os.replace(原子的置換)。
-     途中で落ちても「完成した旧版」か「完成した新版」のどちらかしか存在しない。
-  4. distance_matrix_raw.npy/csv, file_info.csv, spectra.npy 等は「出力(エクスポート)」であり、
-     次回実行でキャッシュとして読み戻すことは一切ない。壊れていても結果を汚染しない。
-  5. 読み込むスペクトルは長さとCDF終端(≈1)を毎回検査し、ゼロ行などの破損を検出する。
-  6. 最後に、ランダムに選んだファイルをwavから計算し直して、行列の値と突き合わせる(自己検証)。
+W2の計算では、2つの離散分布の累積確率境界をマージし、
+分位点関数の差の二乗を全区間で積分する。
+確率点のサンプリングや近似は行わない。
 
-WASSERSTEIN_MODE:
-  ""  : L1, L2, lbL1, lbL2 の4モードをすべて実行(共通部分は1回だけ計算)。
-  それ以外 : 指定した1モードだけ実行。
-
-REBUILD_CACHE:
-  True  : このスクリプトのキャッシュ(スペクトルキャッシュ・distance_state.npz)を削除して全部作り直す。
-          途中で落ちた場合は False に戻して再実行すると、作成済みの分から再開できる。
-  False : 内容(SHA256)が同じものは再利用、新規/変更分だけ計算する。
+キャッシュ・途中再開・原子的保存・自己検証の仕組みは従来版を維持する。
 """
 
 import os
@@ -46,10 +24,19 @@ import json
 import time
 import hashlib
 import datetime
+import shutil
+import traceback
 
 import numpy as np
 import librosa
 from scipy.spatial.distance import cdist
+
+try:
+    from numba import njit, prange, set_num_threads
+except ImportError:
+    njit = None
+    prange = range
+    set_num_threads = None
 
 
 # ==================================================
@@ -57,33 +44,17 @@ from scipy.spatial.distance import cdist
 # ==================================================
 
 ROOT_DIR = os.path.expanduser("./wav/")
-
 TARGET_SR = 96000
 
-# 計算するモード。
-#   ""                            : L1, L2, lbL1, lbL2 のすべてを順に実行する
-#   "L1" / "L2" / "lbL1" / "lbL2" : そのモードだけ実行する
-#     L1 / L2     : 線形周波数軸(L1 = Wasserstein-1、L2 = CDFの差のL2)
-#     lbL1 / lbL2 : 対数軸 x = lb(f / f0)(lb = 底2の対数。単位はオクターブ)
-# 全モード実行のとき、WAV探索・SHA256・スペクトル計算は1回だけ行い、
-# モードごとに距離行列を作る。途中で落ちても、完了したモードはそのまま再利用され、
-# 未完了のモードは保存済みの進捗から再開する。
+# "" : L1, L2, lbL1, lbL2 の全モード
+# "L1" / "L2" / "lbL1" / "lbL2" : 指定モードのみ
 WASSERSTEIN_MODE = ""
 
 ALL_MODES = ["L1", "L2", "lbL1", "lbL2"]
 
-# 対数軸モード("lbL1" / "lbL2")の軸は x = lb(f / f0)。
-#
-# f0 は各ビンの重みには影響しない(刻み幅 dx = lb((k+1)/k) で f0 は消える)。
-# f0 が決めるのは「下限カットオフ」だけ: f0 未満のビン(DC含む)は捨て、
-# 残りのスペクトルを総和1に再正規化してから距離を計算する。
-# 目安: 全楽器の最低基音(バストロンボーンのペダル音 B♭0 ≈ 29 Hz)より少し下 -> 20 Hz。
 LOG_F0_HZ = 20.0
 
-# 出力先は {OUT_DIR_PREFIX}_{モード}(対数軸モードは末尾に _f0-20Hz などが付く)。
 OUT_DIR_PREFIX = "./distanceMatrix"
-
-# スペクトルキャッシュの置き場。モード(L1/L2…)が違っても共通で使える。
 SPECTRA_CACHE_ROOT = "./spectra_cache"
 
 TARGET_DIRS = [
@@ -104,6 +75,7 @@ TARGET_DIRS = [
     "fh_tube-B",
     "fh_bell-cuivre_tube-F",
     "fh_bell-straightMute_tube-F",
+    "fh_bell-straightMute_tube-B",
     "fh_bell-gestopftMute_tube-F",
     "tenortrb",
     "tenortrb_mute-straight",
@@ -132,34 +104,24 @@ TARGET_DIRS = [
     "gauss_FWHM-sixteenthtone",
 ]
 
-# ファイル名にこの文字列を含むものだけを対象にする("" なら全部)。
-# 注意: 絞り込むと、絞り込み外のファイルの距離キャッシュは次回保存時に捨てられる。
 KEYWORD = ""
 
 NORMALIZE_DISTANCE_MATRIX = False
-
 REBUILD_CACHE = False
-
-# 旧版互換の spectra.npy(N x L, float32, 約4GB) を出力するか。
-# このスクリプト自身は読まない(下流の解析・描画用)。不要なら False で数分と4GB書き込みを節約。
 EXPORT_SPECTRA_NPY = False
-
-# 計算が終わった後、キャッシュ(不要になった古いスペクトル)を削除するか。
 PRUNE_UNUSED_SPECTRA = True
 
-
-# ==================================================
-# 計算量・メモリ設定
-# ==================================================
-
-# 一度に保持するCDF本数。1本 = L x 8 byte (L=524289 なら約4MB)。
-# 同時に最大 2 ブロック + 作業用コピーを持つので、16なら約200〜300MB。
+# 一度に保持するスペクトル本数
 CDF_BLOCK_SIZE = 16
 
-# 距離計算の途中経過(distance_state.npz)を保存する間隔[秒]。
+# W2計算に使うNumbaスレッド数
+# CPU負荷が高すぎる場合は1～2に下げる。
+W2_NUMBA_THREADS = 4
+
+# 距離キャッシュ保存間隔[秒]
 CHECKPOINT_SECONDS = 120
 
-# 完了後に、ランダムに選んだこの本数のwavを計算し直して行列と突き合わせる(0で無効)。
+# WAVから再計算して検証するファイル数
 VERIFY_FILES = 6
 
 
@@ -167,11 +129,89 @@ VERIFY_FILES = 6
 # 内部定数
 # ==================================================
 
-# スペクトル/距離の計算式を変えたら必ず上げる(古いキャッシュが自動で使われなくなる)。
-CODE_VERSION = 3        # スペクトル(および線形軸L1/L2の距離)の定義を変えたときだけ上げる。対数軸の定義はfingerprint側で区別する
-SPECTRUM_VERSION = 3    # スペクトル自体の計算式(変えない限りキャッシュを再利用)
-
+CODE_VERSION = 3
+SPECTRUM_VERSION = 3
 TMP_MARK = ".tmp-"
+
+
+# ==================================================
+# Numba: 厳密な離散W2
+# ==================================================
+
+if njit is not None:
+
+    @njit(parallel=True, cache=False)
+    def pairwise_w2(A, B, x, ii, jj):
+        """
+        指定された分布ペアについて厳密な離散W2を計算する。
+
+        A: (n_a, L) の確率質量配列
+        B: (n_b, L) の確率質量配列
+        x: (L,) の支持点座標
+        ii, jj: AとBの行インデックス
+
+        離散分布の分位点関数は、確率区間上で区分定数である。
+        2つの分布の累積確率境界をマージして、
+
+            W2^2 = integral_0^1 |Q_A(u) - Q_B(u)|^2 du
+
+        を全区間について厳密に計算する。
+        """
+
+        n_pairs = len(ii)
+        L = A.shape[1]
+
+        result = np.empty(n_pairs, dtype=np.float64)
+
+        for pair in prange(n_pairs):
+
+            a = A[ii[pair]]
+            b = B[jj[pair]]
+
+            i = 0
+            j = 0
+
+            # 現在のビンまでの累積確率
+            ca = a[0]
+            cb = b[0]
+
+            # 直前に積分した確率位置
+            u = 0.0
+            cost = 0.0
+
+            while i < L and j < L:
+
+                end = min(ca, cb)
+                mass = end - u
+
+                delta = x[i] - x[j]
+                cost += mass * delta * delta
+
+                u = end
+
+                # ca, cbのうち、境界に到達した側だけ進める。
+                # 両者が同じ境界なら両方進める。
+                if ca <= end:
+
+                    i += 1
+
+                    if i < L:
+                        ca += a[i]
+                    else:
+                        ca = 1.0
+
+                if cb <= end:
+
+                    j += 1
+
+                    if j < L:
+                        cb += b[j]
+                    else:
+                        cb = 1.0
+
+            result[pair] = np.sqrt(max(cost, 0.0))
+
+        return result
 
 
 # ==================================================
@@ -181,32 +221,19 @@ TMP_MARK = ".tmp-"
 def _fsync_dir(directory):
 
     try:
-
         fd = os.open(directory or ".", os.O_RDONLY)
-
     except OSError:
-
         return
 
     try:
-
         os.fsync(fd)
-
     except OSError:
-
         pass
-
     finally:
-
         os.close(fd)
 
 
 def atomic_write(path, writer, text=False):
-    """
-    path に直接書かず、同じディレクトリの一時ファイルに書いて
-    fsync してから os.replace する。途中で落ちても path は
-    「古い完成品」か「新しい完成品」のどちらかのまま。
-    """
 
     path = os.path.abspath(path)
     directory = os.path.dirname(path)
@@ -220,7 +247,6 @@ def atomic_write(path, writer, text=False):
         if text:
 
             with open(tmp, "w", encoding="utf-8", newline="") as f:
-
                 writer(f)
                 f.flush()
                 os.fsync(f.fileno())
@@ -228,7 +254,6 @@ def atomic_write(path, writer, text=False):
         else:
 
             with open(tmp, "wb") as f:
-
                 writer(f)
                 f.flush()
                 os.fsync(f.fileno())
@@ -238,11 +263,8 @@ def atomic_write(path, writer, text=False):
     except BaseException:
 
         try:
-
             os.remove(tmp)
-
         except OSError:
-
             pass
 
         raise
@@ -262,7 +284,7 @@ def atomic_save_json(path, obj):
 
     atomic_write(
         path,
-        lambda f: json.dump(obj, f, ensure_ascii=False, indent=2),
+        lambda f: json.dump(f, obj, ensure_ascii=False, indent=2),
         text=True
     )
 
@@ -270,66 +292,51 @@ def atomic_save_json(path, obj):
 def _pid_alive(pid):
 
     if pid == os.getpid():
-
         return True
 
     if os.name != "posix":
-
-        # Windowsのos.killは「終了」を意味してしまうので使わない。
         return True
 
     try:
-
         os.kill(pid, 0)
-
     except ProcessLookupError:
-
         return False
-
     except OSError:
-
         return True
 
     return True
 
 
 def cleanup_stale_tmp(directory):
-    """前回クラッシュで残った一時ファイル(生きていないPIDのもの)を削除する。"""
 
     removed = 0
+
+    if not os.path.isdir(directory):
+        return
 
     for dirpath, _, filenames in os.walk(directory):
 
         for filename in filenames:
 
             if TMP_MARK not in filename:
-
                 continue
 
             pid_text = filename.rsplit(TMP_MARK, 1)[1]
 
             if not pid_text.isdigit():
-
                 continue
 
             if _pid_alive(int(pid_text)):
-
                 continue
 
             try:
-
                 os.remove(os.path.join(dirpath, filename))
                 removed += 1
-
             except OSError:
-
                 pass
 
     if removed:
-
-        print(
-            f"Removed {removed} stale temp file(s) in {directory}"
-        )
+        print(f"Removed {removed} stale temp file(s) in {directory}")
 
 
 # ==================================================
@@ -342,11 +349,8 @@ def is_path_inside(path, directory):
     directory = os.path.abspath(directory)
 
     try:
-
         return os.path.commonpath([path, directory]) == directory
-
     except ValueError:
-
         return False
 
 
@@ -361,7 +365,6 @@ def compute_sha256(file_path, chunk_size=1024 * 1024):
             chunk = f.read(chunk_size)
 
             if not chunk:
-
                 break
 
             sha256.update(chunk)
@@ -378,7 +381,6 @@ def parse_wasserstein_mode(mode):
     mode_lower = mode.lower()
 
     order = 2 if "2" in mode_lower else 1
-
     use_log_axis = mode_lower.startswith("lb")
 
     return order, use_log_axis
@@ -399,20 +401,17 @@ def canonical_mode(mode):
     key = str(mode).strip().lower()
 
     if key not in _MODE_ALIASES:
-
         raise ValueError(
             f"Unknown WASSERSTEIN_MODE {mode!r}. "
-            f"Use \"\" (all modes) or one of {ALL_MODES}."
+            f"Use \"\" or one of {ALL_MODES}."
         )
 
     return _MODE_ALIASES[key]
 
 
 def modes_to_run():
-    """WASSERSTEIN_MODE が空なら全モード、そうでなければ指定の1モード。"""
 
     if str(WASSERSTEIN_MODE).strip() == "":
-
         return list(ALL_MODES)
 
     return [canonical_mode(WASSERSTEIN_MODE)]
@@ -432,7 +431,6 @@ def out_dir_for_mode(mode):
 # ==================================================
 
 def compute_spectrum_distribution(file_path):
-    """wav -> 総和1のスペクトル分布(float64)。"""
 
     y, sr = librosa.load(file_path, sr=None)
 
@@ -444,8 +442,6 @@ def compute_spectrum_distribution(file_path):
             target_sr=TARGET_SR
         )
 
-    # numpyのバージョンによりrfftが float32 のまま計算されることがあるので、
-    # 再現性のため明示的にfloat64で計算する。
     y = np.asarray(y, dtype=np.float64)
 
     spectrum = np.abs(np.fft.rfft(y))
@@ -458,7 +454,7 @@ def compute_spectrum_distribution(file_path):
 
 
 # ==================================================
-# スペクトルキャッシュ(SHA256ごとに1ファイル)
+# スペクトルキャッシュ
 # ==================================================
 
 def spectra_dir():
@@ -490,7 +486,6 @@ class CorruptSpectrum(Exception):
 
 
 def ensure_spectra(current_files, current_sha256):
-    """キャッシュに無いSHA256のスペクトルだけを計算して保存する(1本ずつ原子的)。"""
 
     todo = {}
     unique = set()
@@ -498,15 +493,9 @@ def ensure_spectra(current_files, current_sha256):
     for item in current_files:
 
         sha = current_sha256[item["relative_name"]]
-
         unique.add(sha)
 
-        if sha in todo:
-
-            continue
-
-        if not os.path.exists(spectrum_path(sha)):
-
+        if sha not in todo and not os.path.exists(spectrum_path(sha)):
             todo[sha] = item
 
     print()
@@ -535,12 +524,10 @@ def ensure_spectra(current_files, current_sha256):
             )
 
     if todo:
-
         print()
 
 
 def validate_spectra(current_files, current_sha256):
-    """全スペクトルの形状・dtypeを(ヘッダだけ読んで)確認する。"""
 
     lengths = {}
     bad = []
@@ -552,7 +539,6 @@ def validate_spectra(current_files, current_sha256):
         sha = current_sha256[name]
 
         if sha in seen:
-
             continue
 
         seen.add(sha)
@@ -566,7 +552,6 @@ def validate_spectra(current_files, current_sha256):
             )
 
             if arr.ndim != 1 or arr.dtype != np.float32:
-
                 raise ValueError("unexpected shape/dtype")
 
             lengths.setdefault(int(arr.shape[0]), []).append(name)
@@ -589,9 +574,8 @@ def load_cdf_rows(
     k0=0
 ):
     """
-    指定ファイルのCDFを (本数, L-k0) のfloat64で返す。
-    k0 > 0 のときはビン k0 未満を捨て、残りを総和1に再正規化したCDFにする。
-    重み(積分の刻み幅)を掛け済みなので、あとは cdist で距離が出る。
+    W1用。指定ファイルのCDFを返す。
+    k0 > 0 のときは低域を捨て、残りを総和1に再正規化する。
     """
 
     width = spectrum_len - k0
@@ -608,42 +592,32 @@ def load_cdf_rows(
         name = current_names[gi]
 
         try:
-
             row = np.load(spectrum_path(sha), allow_pickle=False)
-
         except (OSError, ValueError, EOFError) as e:
-
             raise CorruptSpectrum(sha, name, f"cannot read: {e}")
 
         if row.shape != (spectrum_len,):
-
             raise CorruptSpectrum(sha, name, f"bad shape {row.shape}")
 
         if k0 == 0:
 
             np.cumsum(row, dtype=np.float64, out=out[k])
-
             end = out[k, -1]
 
         else:
 
             np.cumsum(row, dtype=np.float64, out=scratch)
-
             end = scratch[-1]
 
-        # 正しいスペクトルなら総和≒1。ゼロ行・欠損・NaNはここで必ず落ちる。
         if not (0.99 < end < 1.01):
-
             raise CorruptSpectrum(sha, name, f"CDF end = {end!r}")
 
         if k0 > 0:
 
             base = scratch[k0 - 1]
-
             kept = end - base
 
             if not kept > 1e-6:
-
                 raise CorruptSpectrum(
                     sha,
                     name,
@@ -651,7 +625,6 @@ def load_cdf_rows(
                 )
 
             np.subtract(scratch[k0:], base, out=out[k])
-
             out[k] /= kept
 
         out[k] *= weight
@@ -659,8 +632,56 @@ def load_cdf_rows(
     return out
 
 
+def load_probability_rows(
+    indices,
+    current_shas,
+    current_names,
+    spectrum_len,
+    k0=0
+):
+    """
+    W2用。スペクトルを離散確率質量として読み込む。
+    k0以降のビンを残し、総和1に再正規化する。
+    """
+
+    width = spectrum_len - k0
+
+    out = np.empty((len(indices), width), dtype=np.float64)
+
+    for k, gi in enumerate(indices):
+
+        gi = int(gi)
+
+        sha = current_shas[gi]
+        name = current_names[gi]
+
+        try:
+            row = np.load(spectrum_path(sha), allow_pickle=False)
+        except (OSError, ValueError, EOFError) as e:
+            raise CorruptSpectrum(sha, name, f"cannot read: {e}")
+
+        if row.shape != (spectrum_len,):
+            raise CorruptSpectrum(sha, name, f"bad shape {row.shape}")
+
+        p = np.asarray(row[k0:], dtype=np.float64)
+
+        if not np.all(np.isfinite(p)) or np.any(p < 0):
+            raise CorruptSpectrum(sha, name, "invalid probability values")
+
+        total = np.sum(p, dtype=np.float64)
+
+        if not total > 1e-12:
+            raise CorruptSpectrum(
+                sha, name, f"invalid probability mass: {total}"
+            )
+
+        out[k] = p / total
+
+    return out
+
+
 # ==================================================
-# 距離キャッシュ状態(1ファイル)
+# 距離キャッシュ状態
 # ==================================================
 
 def save_state(path, shas, D, valid, fingerprint):
@@ -679,10 +700,8 @@ def save_state(path, shas, D, valid, fingerprint):
 
 
 def load_state(path, fingerprint):
-    """壊れている/条件が違う場合は None(= 使わない)。"""
 
     if not os.path.exists(path):
-
         return None
 
     try:
@@ -697,7 +716,6 @@ def load_state(path, fingerprint):
     except Exception as e:
 
         print(f"WARNING: ignoring unreadable distance_state.npz: {e}")
-
         return None
 
     if saved_fp != fingerprint:
@@ -716,10 +734,8 @@ def load_state(path, fingerprint):
     if D.shape != (n, n) or valid.shape != (n, n):
 
         print("WARNING: distance_state.npz has inconsistent shapes; ignored.")
-
         return None
 
-    # 非対称/非有限の要素は「未計算」とみなす
     valid &= valid.T
     valid &= np.isfinite(D)
 
@@ -727,10 +743,6 @@ def load_state(path, fingerprint):
 
 
 def build_initial_matrices(current_shas, prior):
-    """
-    現在のファイル順の (D, valid) を作る。
-    以前の状態に同じSHA256の行があれば、その行・列の値を持ってくる(位置ではなく内容で対応)。
-    """
 
     n = len(current_shas)
 
@@ -744,7 +756,6 @@ def build_initial_matrices(current_shas, prior):
         prior_index = {}
 
         for i, sha in enumerate(prior_shas):
-
             prior_index.setdefault(sha, i)
 
         new_idx = []
@@ -755,7 +766,6 @@ def build_initial_matrices(current_shas, prior):
             j = prior_index.get(sha)
 
             if j is not None:
-
                 new_idx.append(i)
                 old_idx.append(j)
 
@@ -767,13 +777,11 @@ def build_initial_matrices(current_shas, prior):
             D[np.ix_(ni, ni)] = prior_D[np.ix_(oi, oi)]
             valid[np.ix_(ni, ni)] = prior_valid[np.ix_(oi, oi)]
 
-    # 内容が同一(SHA256一致)なら距離は定義上0
+    # SHA256が同一なら距離は0
     _, codes = np.unique(
         np.asarray(current_shas),
         return_inverse=True
     )
-
-    codes = codes.reshape(-1)
 
     same = codes[:, None] == codes[None, :]
 
@@ -781,14 +789,13 @@ def build_initial_matrices(current_shas, prior):
     valid[same] = True
 
     valid &= valid.T
-
     D[~valid] = 0.0
 
     return D, valid
 
 
 # ==================================================
-# 距離計算(未計算のペアだけ)
+# W1距離計算
 # ==================================================
 
 def compute_missing_distances(
@@ -812,10 +819,9 @@ def compute_missing_distances(
     if total == 0:
 
         print("  all distances are already cached.")
-
         return 0
 
-    print(f"  pairs to compute: {total}")
+    print(f"  W1 pairs to compute: {total}")
 
     done = 0
     t_start = time.time()
@@ -830,7 +836,6 @@ def compute_missing_distances(
             row_missing = ~valid[bi:ei, bi:].all(axis=1)
 
             if not row_missing.any():
-
                 continue
 
             need_rows = np.flatnonzero(row_missing)
@@ -854,12 +859,9 @@ def compute_missing_distances(
                 missing = ~valid[bi:ei, bj:ej]
 
                 if bj == bi:
-
-                    # 対角タイルは上三角だけ計算して鏡映する
                     missing = np.triu(missing, 1)
 
                 if not missing.any():
-
                     continue
 
                 rows = np.flatnonzero(missing.any(axis=1))
@@ -872,7 +874,6 @@ def compute_missing_distances(
                     pos = row_pos[cols]
 
                     if (pos < 0).any():
-
                         raise RuntimeError(
                             "internal error: asymmetric validity mask"
                         )
@@ -904,6 +905,7 @@ def compute_missing_distances(
 
                 D[gi, gj] = values
                 D[gj, gi] = values
+
                 valid[gi, gj] = True
                 valid[gj, gi] = True
 
@@ -914,13 +916,11 @@ def compute_missing_distances(
             del cdf_i
 
             elapsed = time.time() - t_start
-
             rate = done / elapsed if elapsed > 0 else 0.0
-
             eta = (total - done) / rate if rate > 0 else float("nan")
 
             print(
-                f"\r  distances: {done}/{total} "
+                f"\r  W1 distances: {done}/{total} "
                 f"({100.0 * done / total:5.1f}%) "
                 f"ETA {eta / 60:6.1f} min   ",
                 end="",
@@ -929,20 +929,21 @@ def compute_missing_distances(
 
             if time.time() - t_ckpt >= CHECKPOINT_SECONDS:
 
-                save_state(state_path, current_shas, D, valid, fingerprint)
+                save_state(
+                    state_path,
+                    current_shas,
+                    D,
+                    valid,
+                    fingerprint
+                )
 
                 t_ckpt = time.time()
 
     except BaseException:
 
-        # Ctrl-Cや例外のときも、ここまでの計算結果は残す
-        # (OOM killなどSIGKILLのときは定期チェックポイントが効く)。
         try:
-
             save_state(state_path, current_shas, D, valid, fingerprint)
-
         except Exception:
-
             pass
 
         raise
@@ -953,18 +954,210 @@ def compute_missing_distances(
 
 
 # ==================================================
-# 自己検証(キャッシュを使わずwavから計算し直して照合)
+# W2距離計算
 # ==================================================
 
-def reference_distance(spec_a, spec_b, order, use_log, df, dx_eff, k0):
-    """cdistを使わない素朴な参照実装(float32保存値 -> k0未満を捨てて再正規化 -> float64 CDF)。"""
+def compute_missing_w2_distances(
+    D,
+    valid,
+    current_shas,
+    current_names,
+    spectrum_len,
+    k0,
+    coordinates,
+    state_path,
+    fingerprint
+):
+    """
+    未計算ペアの厳密な離散W2を計算する。
+
+    1つのペアについて、2つの累積確率列を同時に走査する。
+    走査区間ごとに分位点関数は定数なので、区間長×座標差の二乗を加算する。
+    """
+
+    n = len(current_shas)
+    block = CDF_BLOCK_SIZE
+
+    total = int(np.count_nonzero(~valid)) // 2
+
+    if total == 0:
+
+        print("  all distances are already cached.")
+        return 0
+
+    print(f"  exact W2 pairs to compute: {total}")
+
+    done = 0
+    t_start = time.time()
+    t_ckpt = t_start
+
+    try:
+
+        for bi in range(0, n, block):
+
+            ei = min(bi + block, n)
+
+            A = load_probability_rows(
+                np.arange(bi, ei),
+                current_shas,
+                current_names,
+                spectrum_len,
+                k0
+            )
+
+            for bj in range(bi, n, block):
+
+                ej = min(bj + block, n)
+
+                missing = ~valid[bi:ei, bj:ej]
+
+                if bj == bi:
+                    missing = np.triu(missing, 1)
+
+                if not missing.any():
+                    continue
+
+                ii, jj = np.nonzero(missing)
+
+                if bj == bi:
+
+                    B = A
+
+                else:
+
+                    B = load_probability_rows(
+                        np.arange(bj, ej),
+                        current_shas,
+                        current_names,
+                        spectrum_len,
+                        k0
+                    )
+
+                values = pairwise_w2(
+                    A,
+                    B,
+                    coordinates,
+                    ii.astype(np.int64),
+                    jj.astype(np.int64)
+                )
+
+                gi = bi + ii
+                gj = bj + jj
+
+                D[gi, gj] = values
+                D[gj, gi] = values
+
+                valid[gi, gj] = True
+                valid[gj, gi] = True
+
+                done += len(ii)
+
+                del B, values
+
+                elapsed = time.time() - t_start
+                rate = done / elapsed if elapsed > 0 else 0.0
+                eta = (total - done) / rate if rate > 0 else float("nan")
+
+                print(
+                    f"\r  W2 distances: {done}/{total} "
+                    f"({100.0 * done / total:5.1f}%) "
+                    f"ETA {eta / 60:6.1f} min   ",
+                    end="",
+                    flush=True
+                )
+
+                if time.time() - t_ckpt >= CHECKPOINT_SECONDS:
+
+                    save_state(
+                        state_path,
+                        current_shas,
+                        D,
+                        valid,
+                        fingerprint
+                    )
+
+                    t_ckpt = time.time()
+
+            del A
+
+    except BaseException:
+
+        try:
+            save_state(state_path, current_shas, D, valid, fingerprint)
+        except Exception:
+            pass
+
+        raise
+
+    print()
+
+    return done
+
+
+# ==================================================
+# 自己検証
+# ==================================================
+
+def reference_w2(spec_a, spec_b, coordinates, k0):
+    """
+    Numbaを使わない独立したW2参照計算。
+    離散分布の累積確率境界をPythonでマージする。
+    """
+
+    a = np.asarray(spec_a[k0:], dtype=np.float64).copy()
+    b = np.asarray(spec_b[k0:], dtype=np.float64).copy()
+
+    a /= np.sum(a, dtype=np.float64)
+    b /= np.sum(b, dtype=np.float64)
+
+    L = len(a)
+
+    i = 0
+    j = 0
+
+    ca = a[0]
+    cb = b[0]
+
+    u = 0.0
+    cost = 0.0
+
+    while i < L and j < L:
+
+        end = min(ca, cb)
+        mass = end - u
+
+        delta = coordinates[i] - coordinates[j]
+        cost += mass * delta * delta
+
+        u = end
+
+        if ca <= end:
+
+            i += 1
+
+            if i < L:
+                ca += a[i]
+            else:
+                ca = 1.0
+
+        if cb <= end:
+
+            j += 1
+
+            if j < L:
+                cb += b[j]
+            else:
+                cb = 1.0
+
+    return float(np.sqrt(max(cost, 0.0)))
+
+
+def reference_w1(spec_a, spec_b, use_log, df, dx_eff, k0):
 
     sa = np.asarray(spec_a, dtype=np.float64)[k0:]
     sb = np.asarray(spec_b, dtype=np.float64)[k0:]
 
-    # 距離計算本体(load_cdf_rows)と同じ扱いにする: 再正規化するのは低域を捨てたとき(k0>0)だけ。
-    # k0=0 でも再正規化すると、float32保存による総和の1からのずれ(約1e-9)が
-    # 距離に約1e-7の相対差として出てしまい、正しい行列を誤って不一致と判定する。
+    # k0>0では低域を捨てた後に再正規化する。
     if k0 > 0:
 
         sa = sa / np.sum(sa)
@@ -975,19 +1168,10 @@ def reference_distance(spec_a, spec_b, order, use_log, df, dx_eff, k0):
 
     diff = np.abs(fa - fb)
 
-    if order == 1:
-
-        if use_log:
-
-            return float(np.sum(diff * dx_eff))
-
-        return float(np.sum(diff) * df)
-
     if use_log:
+        return float(np.sum(diff * dx_eff))
 
-        return float(np.sqrt(np.sum(diff ** 2 * dx_eff)))
-
-    return float(np.sqrt(np.sum(diff ** 2) * df))
+    return float(np.sum(diff) * df)
 
 
 def verify_random_files(
@@ -998,23 +1182,24 @@ def verify_random_files(
     use_log,
     df,
     dx_eff,
-    k0
+    k0,
+    coordinates
 ):
 
     n = len(current_files)
-
     k = min(VERIFY_FILES, n)
 
     if k <= 0:
-
         return
 
     rng = np.random.default_rng()
 
-    picked = sorted(int(i) for i in rng.choice(n, size=k, replace=False))
+    picked = sorted(
+        int(i) for i in rng.choice(n, size=k, replace=False)
+    )
 
     print()
-    print(f"Verifying {k} random file(s) against fresh wav computation...")
+    print(f"Verifying {k} random file(s) against fresh WAV computation...")
 
     fresh = {}
 
@@ -1024,12 +1209,16 @@ def verify_random_files(
             current_files[i]["path"]
         ).astype(np.float32)
 
-        cached = np.load(spectrum_path(current_shas[i]))
+        cached = np.load(
+            spectrum_path(current_shas[i]),
+            allow_pickle=False
+        )
 
         err = float(
             np.sum(
                 np.abs(
-                    spec.astype(np.float64) - cached.astype(np.float64)
+                    spec.astype(np.float64)
+                    - cached.astype(np.float64)
                 )
             )
         )
@@ -1039,8 +1228,7 @@ def verify_random_files(
             raise RuntimeError(
                 "VERIFY FAILED: cached spectrum differs from fresh "
                 f"computation: {current_files[i]['relative_name']} "
-                f"(L1 diff {err:.3e}). "
-                "Set REBUILD_CACHE=True and run again."
+                f"(L1 diff {err:.3e}). Set REBUILD_CACHE=True."
             )
 
         fresh[i] = spec
@@ -1049,7 +1237,11 @@ def verify_random_files(
 
     if others:
 
-        extra = rng.choice(others, size=min(10, len(others)), replace=False)
+        extra = rng.choice(
+            others,
+            size=min(10, len(others)),
+            replace=False
+        )
 
     else:
 
@@ -1062,17 +1254,35 @@ def verify_random_files(
 
         nonlocal checked, worst
 
-        ref = reference_distance(spec_i, spec_j, order, use_log, df, dx_eff, k0)
+        if order == 2:
+
+            ref = reference_w2(
+                spec_i,
+                spec_j,
+                coordinates,
+                k0
+            )
+
+        else:
+
+            ref = reference_w1(
+                spec_i,
+                spec_j,
+                use_log,
+                df,
+                dx_eff,
+                k0
+            )
 
         got = float(D[i, j])
 
-        rel = abs(ref - got) / max(abs(ref), 1e-300)
+        err = abs(ref - got)
+        rel = err / max(abs(ref), 1e-300)
 
         worst = max(worst, rel)
-
         checked += 1
 
-        if rel > 1e-7 and abs(ref - got) > 1e-12:
+        if err > max(1e-12, abs(ref) * 1e-7):
 
             raise RuntimeError(
                 "VERIFY FAILED: "
@@ -1091,7 +1301,12 @@ def verify_random_files(
 
             j = int(j)
 
-            check(i, j, fresh[i], np.load(spectrum_path(current_shas[j])))
+            other = np.load(
+                spectrum_path(current_shas[j]),
+                allow_pickle=False
+            )
+
+            check(i, j, fresh[i], other)
 
     print(
         f"  OK: {checked} pair(s) match "
@@ -1100,7 +1315,7 @@ def verify_random_files(
 
 
 # ==================================================
-# 出力(エクスポート)。キャッシュとしては読み戻さない。
+# 出力
 # ==================================================
 
 def write_matrix_csv(path, names, matrix):
@@ -1113,13 +1328,15 @@ def write_matrix_csv(path, names, matrix):
 
         for i in range(len(names)):
 
-            w.writerow([names[i]] + np.asarray(matrix[i], dtype=np.float64).tolist())
+            w.writerow(
+                [names[i]]
+                + np.asarray(matrix[i], dtype=np.float64).tolist()
+            )
 
     atomic_write(path, writer, text=True)
 
 
 def export_spectra_npy(path, current_shas, spectrum_len):
-    """spectra.npy(N x L, float32)を1行ずつ書き出す。メモリマップは使わない。"""
 
     n = len(current_shas)
 
@@ -1137,7 +1354,9 @@ def export_spectra_npy(path, current_shas, spectrum_len):
 
             row = np.load(spectrum_path(sha), allow_pickle=False)
 
-            f.write(np.ascontiguousarray(row, dtype="<f4").tobytes())
+            f.write(
+                np.ascontiguousarray(row, dtype="<f4").tobytes()
+            )
 
             if (k + 1) % 100 == 0 or k + 1 == n:
 
@@ -1152,21 +1371,9 @@ def export_spectra_npy(path, current_shas, spectrum_len):
     print()
 
 
-# ==================================================
-# 低域カット(対数軸)・スペクトル出力の共有
-# ==================================================
-
 def link_or_copy_spectra_npy(path, current_shas, spectrum_len, ctx):
-    """
-    spectra.npy(約4GB)を、モードごとの出力フォルダにそれぞれ置く。
-    最初の1回だけ実際に書き出し、2回目以降は同じファイルへのハードリンク
-    (できなければコピー、それも駄目なら書き出し直し)にして、書き込みを節約する。
-    各フォルダの spectra.npy は、更新時は os.replace で別ファイルに置き換わるので、
-    リンクを共有していても他のフォルダの内容が書き換わることはない。
-    """
 
     path = os.path.abspath(path)
-
     src = ctx.get("spectra_npy_src")
 
     if src and os.path.exists(src) and os.path.abspath(src) != path:
@@ -1176,11 +1383,9 @@ def link_or_copy_spectra_npy(path, current_shas, spectrum_len, ctx):
         try:
 
             if os.path.exists(tmp):
-
                 os.remove(tmp)
 
             os.link(src, tmp)
-
             os.replace(tmp, path)
 
             _fsync_dir(os.path.dirname(path))
@@ -1192,21 +1397,15 @@ def link_or_copy_spectra_npy(path, current_shas, spectrum_len, ctx):
         except OSError:
 
             try:
-
                 os.remove(tmp)
-
             except OSError:
-
                 pass
 
         try:
 
-            import shutil
-
             def copier(f):
 
                 with open(src, "rb") as g:
-
                     shutil.copyfileobj(g, f, 16 * 1024 * 1024)
 
             atomic_write(path, copier)
@@ -1216,7 +1415,6 @@ def link_or_copy_spectra_npy(path, current_shas, spectrum_len, ctx):
             return
 
         except OSError:
-
             pass
 
     export_spectra_npy(path, current_shas, spectrum_len)
@@ -1225,7 +1423,7 @@ def link_or_copy_spectra_npy(path, current_shas, spectrum_len, ctx):
 
 
 # ==================================================
-# 共通の準備(WAV探索・SHA256・スペクトル)。全モードで1回だけ。
+# 共通準備
 # ==================================================
 
 def prepare_inputs(modes):
@@ -1236,27 +1434,20 @@ def prepare_inputs(modes):
     for d in out_dirs:
 
         os.makedirs(d, exist_ok=True)
-
-        # 前回クラッシュの残骸(一時ファイル)を掃除
         cleanup_stale_tmp(d)
 
     if os.path.isdir(SPECTRA_CACHE_ROOT):
-
         cleanup_stale_tmp(SPECTRA_CACHE_ROOT)
-
-    # ------------------------------------------------
-    # REBUILD_CACHE: このスクリプトのキャッシュを破棄
-    # ------------------------------------------------
 
     if REBUILD_CACHE:
 
-        import shutil
-
         print()
-        print("REBUILD_CACHE=True: discarding cached spectra and distance state.")
+        print(
+            "REBUILD_CACHE=True: discarding cached spectra "
+            "and distance states."
+        )
 
         if os.path.isdir(spectra_dir()):
-
             shutil.rmtree(spectra_dir())
 
         for d in out_dirs:
@@ -1264,18 +1455,14 @@ def prepare_inputs(modes):
             state = os.path.join(d, "distance_state.npz")
 
             if os.path.exists(state):
-
                 os.remove(state)
 
         print(
-            "  (If this run is interrupted, set REBUILD_CACHE=False and "
-            "run again to resume from what was already built.)"
+            "If interrupted, set REBUILD_CACHE=False and rerun "
+            "to resume from saved progress."
         )
 
-    # ------------------------------------------------
     # WAV探索
-    # ------------------------------------------------
-
     current_files = []
 
     for group_name in TARGET_DIRS:
@@ -1285,13 +1472,12 @@ def prepare_inputs(modes):
         if not os.path.isdir(group_dir):
 
             print(f"WARNING: directory not found: {group_dir}")
-
             continue
 
         filenames = sorted(
-            filename
-            for filename in os.listdir(group_dir)
-            if filename.lower().endswith(".wav")
+            fn
+            for fn in os.listdir(group_dir)
+            if fn.lower().endswith(".wav")
         )
 
         for filename in filenames:
@@ -1299,37 +1485,29 @@ def prepare_inputs(modes):
             file_path = os.path.join(group_dir, filename)
 
             if any(is_path_inside(file_path, o) for o in out_abs_list):
-
                 continue
 
             if KEYWORD and KEYWORD not in filename:
-
                 continue
 
-            current_files.append(
-                {
-                    "group_name": group_name,
-                    "filename": filename,
-                    "relative_name": f"{group_name}/{filename}",
-                    "path": file_path,
-                }
-            )
+            current_files.append({
+                "group_name": group_name,
+                "filename": filename,
+                "relative_name": f"{group_name}/{filename}",
+                "path": file_path,
+            })
 
-    if len(current_files) == 0:
-
+    if not current_files:
         raise RuntimeError("No WAV files were found.")
 
     N = len(current_files)
 
-    current_names = [item["relative_name"] for item in current_files]
+    current_names = [
+        item["relative_name"] for item in current_files
+    ]
 
     print()
     print(f"Current WAV files: {N}")
-
-    # ------------------------------------------------
-    # SHA256(毎回、実ファイルの中身から計算する)
-    # ------------------------------------------------
-
     print()
     print("Calculating SHA256...")
 
@@ -1337,47 +1515,53 @@ def prepare_inputs(modes):
 
     for i, item in enumerate(current_files):
 
-        current_sha256[item["relative_name"]] = compute_sha256(item["path"])
+        current_sha256[item["relative_name"]] = compute_sha256(
+            item["path"]
+        )
 
         if (i + 1) % 50 == 0 or i + 1 == N:
 
-            print(f"\r  SHA256: {i + 1}/{N}", end="", flush=True)
+            print(
+                f"\r  SHA256: {i + 1}/{N}",
+                end="",
+                flush=True
+            )
 
     print()
 
-    current_shas = [current_sha256[name] for name in current_names]
-
-    # ------------------------------------------------
-    # スペクトル(SHA256ごとにキャッシュ)
-    # ------------------------------------------------
+    current_shas = [
+        current_sha256[name] for name in current_names
+    ]
 
     ensure_spectra(current_files, current_sha256)
 
-    lengths, bad = validate_spectra(current_files, current_sha256)
+    lengths, bad = validate_spectra(
+        current_files,
+        current_sha256
+    )
 
     if bad:
 
         print(
-            f"WARNING: {len(bad)} cached spectrum file(s) are unreadable; "
-            "recomputing them."
+            f"WARNING: {len(bad)} cached spectrum file(s) unreadable; "
+            "recomputing."
         )
 
         for sha in bad:
 
             try:
-
                 os.remove(spectrum_path(sha))
-
             except OSError:
-
                 pass
 
         ensure_spectra(current_files, current_sha256)
 
-        lengths, bad = validate_spectra(current_files, current_sha256)
+        lengths, bad = validate_spectra(
+            current_files,
+            current_sha256
+        )
 
         if bad:
-
             raise RuntimeError(
                 f"{len(bad)} spectrum file(s) could not be created."
             )
@@ -1389,13 +1573,13 @@ def prepare_inputs(modes):
         for length, names in sorted(lengths.items()):
 
             lines.append(
-                f"  length {length}: {len(names)} file(s), e.g. "
-                + ", ".join(names[:3])
+                f"  length {length}: {len(names)} file(s), "
+                f"e.g. {', '.join(names[:3])}"
             )
 
         raise RuntimeError(
-            "Spectrum lengths differ between files. "
-            "All wav files must have the same length after resampling.\n"
+            "Spectrum lengths differ. All WAV files must have the same "
+            "length after resampling.\n"
             + "\n".join(lines)
         )
 
@@ -1404,7 +1588,12 @@ def prepare_inputs(modes):
     print()
     print(f"Spectrum length: {L}")
 
-    freqs = np.linspace(0, TARGET_SR / 2, L, dtype=np.float64)
+    freqs = np.linspace(
+        0,
+        TARGET_SR / 2,
+        L,
+        dtype=np.float64
+    )
 
     df = float(freqs[1] - freqs[0]) if L > 1 else 1.0
 
@@ -1421,7 +1610,7 @@ def prepare_inputs(modes):
 
 
 # ==================================================
-# 1つのモードの距離行列を作る
+# 1つのモードを実行
 # ==================================================
 
 def run_mode(ctx, mode):
@@ -1430,12 +1619,11 @@ def run_mode(ctx, mode):
 
     order, use_log = parse_wasserstein_mode(mode)
 
-    metric = "cityblock" if order == 1 else "euclidean"
-
     current_files = ctx["current_files"]
     current_names = ctx["current_names"]
     current_sha256 = ctx["current_sha256"]
     current_shas = ctx["current_shas"]
+
     N = ctx["N"]
     L = ctx["L"]
     freqs = ctx["freqs"]
@@ -1463,48 +1651,50 @@ def run_mode(ctx, mode):
     print(f"# Mode: {mode}    ->  {out_dir}")
     print("#" * 60)
 
-    # ------------------------------------------------
-    # 周波数軸・積分の刻み幅
-    # ------------------------------------------------
-
+    # 周波数座標
     if use_log:
 
         if not LOG_F0_HZ > 0:
+            raise ValueError("LOG_F0_HZ must be > 0.")
 
-            raise ValueError("LOG_F0_HZ must be > 0 for log-axis modes.")
-
-        # f0 以上のビンだけを使う(DC=0Hzは常に除外)
-        k0 = max(1, int(np.searchsorted(freqs, LOG_F0_HZ, side="left")))
+        k0 = max(
+            1,
+            int(np.searchsorted(freqs, LOG_F0_HZ, side="left"))
+        )
 
         if L - k0 < 2:
+            raise ValueError(
+                "LOG_F0_HZ is too high: fewer than 2 bins remain."
+            )
 
-            raise ValueError("LOG_F0_HZ is too high: fewer than 2 bins remain.")
+        coordinates = np.log2(
+            freqs[k0:] / LOG_F0_HZ
+        )
 
-        x = np.log2(freqs[k0:] / LOG_F0_HZ)
-
-        dx_eff = np.diff(x)
+        dx_eff = np.diff(coordinates)
         dx_eff = np.append(dx_eff, dx_eff[-1])
 
         w = dx_eff
 
         print(
-            f"Log axis: x = lb(f / {LOG_F0_HZ:g} Hz); "
-            f"dropping bins 0..{k0 - 1} (< {freqs[k0]:.4f} Hz), "
-            f"using {L - k0} of {L} bins"
+            f"Log axis: x = log2(f / {LOG_F0_HZ:g} Hz); "
+            f"dropping bins 0..{k0 - 1}, "
+            f"using {L - k0}/{L} bins"
         )
 
     else:
 
         k0 = 0
+        coordinates = freqs
         dx_eff = None
         w = df
 
-    # L1: sum |dF| * w          -> cityblock( F*w )
-    # L2: sqrt( sum dF^2 * w )  -> euclidean( F*sqrt(w) )
-    weight = w if order == 1 else np.sqrt(w)
+    # W1は従来のCDF積分方式。
+    # W2は確率質量配列と座標を直接使う。
+    weight = w if order == 1 else None
 
     # ------------------------------------------------
-    # 距離キャッシュ状態の読み込み(内容=SHA256で対応付け)
+    # fingerprint
     # ------------------------------------------------
 
     fingerprint = {
@@ -1515,18 +1705,32 @@ def run_mode(ctx, mode):
         "spectrum_len": int(L),
     }
 
+    if order == 2:
+
+        # 旧L2はCDFのL2距離だったため、このキーの有無で区別する。
+        fingerprint["distance_definition"] = (
+            "exact_discrete_quantile_w2_v1"
+        )
+
     if use_log:
 
-        # 軸の定義: x = lb(f / f0)、f0未満を捨てて再正規化。
-        # 旧版の x = lb(f + 1) で作った状態とはこのキーの有無で区別され、自動的に使われなくなる。
         fingerprint["log_f0_hz"] = float(LOG_F0_HZ)
         fingerprint["log_k0"] = int(k0)
 
-    prior = None if REBUILD_CACHE else load_state(p_state, fingerprint)
+    prior = (
+        None
+        if REBUILD_CACHE
+        else load_state(p_state, fingerprint)
+    )
 
-    D, valid = build_initial_matrices(current_shas, prior)
+    D, valid = build_initial_matrices(
+        current_shas,
+        prior
+    )
 
-    reused_pairs = (int(np.count_nonzero(valid)) - N) // 2
+    reused_pairs = (
+        int(np.count_nonzero(valid)) - N
+    ) // 2
 
     print()
     print("Distance matrix:")
@@ -1542,18 +1746,34 @@ def run_mode(ctx, mode):
 
         try:
 
-            new_pairs = compute_missing_distances(
-                D,
-                valid,
-                current_shas,
-                current_names,
-                L,
-                weight,
-                k0,
-                metric,
-                p_state,
-                fingerprint
-            )
+            if order == 1:
+
+                new_pairs = compute_missing_distances(
+                    D,
+                    valid,
+                    current_shas,
+                    current_names,
+                    L,
+                    weight,
+                    k0,
+                    "cityblock",
+                    p_state,
+                    fingerprint
+                )
+
+            else:
+
+                new_pairs = compute_missing_w2_distances(
+                    D,
+                    valid,
+                    current_shas,
+                    current_names,
+                    L,
+                    k0,
+                    coordinates,
+                    p_state,
+                    fingerprint
+                )
 
             break
 
@@ -1563,25 +1783,30 @@ def run_mode(ctx, mode):
             print(f"WARNING: corrupt spectrum cache: {e}")
 
             if attempt == 1:
-
                 raise
 
             try:
-
                 os.remove(spectrum_path(e.sha))
-
             except OSError:
-
                 pass
 
-            ensure_spectra(current_files, current_sha256)
+            ensure_spectra(
+                current_files,
+                current_sha256
+            )
 
     if not valid.all():
+        raise RuntimeError(
+            "internal error: some distances were not computed"
+        )
 
-        raise RuntimeError("internal error: some distances were not computed")
-
-    # 完成した状態を保存(次回はこれがキャッシュになる)
-    save_state(p_state, current_shas, D, valid, fingerprint)
+    save_state(
+        p_state,
+        current_shas,
+        D,
+        valid,
+        fingerprint
+    )
 
     # ------------------------------------------------
     # 自己検証
@@ -1595,11 +1820,12 @@ def run_mode(ctx, mode):
         use_log,
         df,
         dx_eff,
-        k0
+        k0,
+        coordinates
     )
 
     # ------------------------------------------------
-    # ここから出力(エクスポート)。キャッシュとしては読み戻さない。
+    # 出力
     # ------------------------------------------------
 
     print()
@@ -1609,23 +1835,25 @@ def run_mode(ctx, mode):
 
     atomic_save_npy(p_raw_npy, D)
 
-    write_matrix_csv(p_raw_csv, current_names, D)
+    write_matrix_csv(
+        p_raw_csv,
+        current_names,
+        D
+    )
 
     # file_info / group_info
     file_info_rows = []
 
     for i, item in enumerate(current_files):
 
-        file_info_rows.append(
-            {
-                "index": i,
-                "group_index": -1,
-                "group_name": item["group_name"],
-                "filename": item["filename"],
-                "relative_name": item["relative_name"],
-                "path": item["path"],
-            }
-        )
+        file_info_rows.append({
+            "index": i,
+            "group_index": -1,
+            "group_name": item["group_name"],
+            "filename": item["filename"],
+            "relative_name": item["relative_name"],
+            "path": item["path"],
+        })
 
     group_info_rows = []
 
@@ -1638,31 +1866,29 @@ def run_mode(ctx, mode):
         ]
 
         if not indices:
-
             continue
 
-        group_info_rows.append(
-            {
-                "group_index": group_index,
-                "group_name": group_name,
-                "size": len(indices),
-                "start": min(indices),
-                "end": max(indices),
-            }
-        )
+        group_info_rows.append({
+            "group_index": group_index,
+            "group_name": group_name,
+            "size": len(indices),
+            "start": min(indices),
+            "end": max(indices),
+        })
 
         for i in indices:
-
             file_info_rows[i]["group_index"] = group_index
 
     def write_dict_csv(path, rows, columns):
 
         def writer(f):
 
-            w_ = csv.DictWriter(f, fieldnames=columns)
+            w_ = csv.DictWriter(
+                f,
+                fieldnames=columns
+            )
 
             w_.writeheader()
-
             w_.writerows(rows)
 
         atomic_write(path, writer, text=True)
@@ -1670,16 +1896,32 @@ def run_mode(ctx, mode):
     write_dict_csv(
         p_file_info,
         file_info_rows,
-        ["index", "group_index", "group_name", "filename", "relative_name", "path"]
+        [
+            "index",
+            "group_index",
+            "group_name",
+            "filename",
+            "relative_name",
+            "path"
+        ]
     )
 
     write_dict_csv(
         p_group_info,
         group_info_rows,
-        ["group_index", "group_name", "size", "start", "end"]
+        [
+            "group_index",
+            "group_name",
+            "size",
+            "start",
+            "end"
+        ]
     )
 
-    atomic_save_json(p_sha_json, current_sha256)
+    atomic_save_json(
+        p_sha_json,
+        current_sha256
+    )
 
     if not os.path.exists(p_display):
 
@@ -1700,27 +1942,36 @@ def run_mode(ctx, mode):
         d_max = float(np.max(D))
 
         if d_max == d_min:
-
             normalized = np.zeros_like(D)
-
         else:
-
             normalized = (D - d_min) / (d_max - d_min)
 
-        atomic_save_npy(p_norm_npy, normalized)
+        atomic_save_npy(
+            p_norm_npy,
+            normalized
+        )
 
-        write_matrix_csv(p_norm_csv, current_names, normalized)
+        write_matrix_csv(
+            p_norm_csv,
+            current_names,
+            normalized
+        )
 
         del normalized
 
     if EXPORT_SPECTRA_NPY:
 
-        link_or_copy_spectra_npy(p_spectra_npy, current_shas, L, ctx)
+        link_or_copy_spectra_npy(
+            p_spectra_npy,
+            current_shas,
+            L,
+            ctx
+        )
 
-    # 最後に「この出力一式が完成した」ことを示すマニフェストを書く。
     digest = hashlib.sha256(
         "\n".join(
-            f"{name}\t{sha}" for name, sha in zip(current_names, current_shas)
+            f"{name}\t{sha}"
+            for name, sha in zip(current_names, current_shas)
         ).encode("utf-8")
     ).hexdigest()
 
@@ -1728,7 +1979,9 @@ def run_mode(ctx, mode):
         p_manifest,
         {
             "complete": True,
-            "finished_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "finished_at": datetime.datetime.now().isoformat(
+                timespec="seconds"
+            ),
             "n_files": N,
             "spectrum_bins": int(L),
             "wasserstein_mode": mode,
@@ -1741,8 +1994,13 @@ def run_mode(ctx, mode):
     elapsed = time.time() - t_mode
 
     print()
-    print(f"[{mode}] completed: {N} files, reused {reused_pairs} pairs, "
-          f"computed {new_pairs} pairs, {elapsed / 60:.1f} min")
+    print(
+        f"[{mode}] completed: {N} files, "
+        f"reused {reused_pairs} pairs, "
+        f"computed {new_pairs} pairs, "
+        f"{elapsed / 60:.1f} min"
+    )
+
     print(f"  Raw NPY        : {p_raw_npy}")
     print(f"  Raw CSV        : {p_raw_csv}")
     print(f"  File info      : {p_file_info}")
@@ -1759,12 +2017,15 @@ def run_mode(ctx, mode):
 
 
 # ==================================================
-# 使われなくなったスペクトルキャッシュの整理(全モード成功後に1回)
+# 未使用スペクトルキャッシュの整理
 # ==================================================
 
 def report_unused_spectra(ctx, prune_allowed):
 
-    keep = {spectrum_path(sha) for sha in ctx["current_shas"]}
+    keep = {
+        spectrum_path(sha)
+        for sha in ctx["current_shas"]
+    }
 
     unused = []
 
@@ -1777,11 +2038,9 @@ def report_unused_spectra(ctx, prune_allowed):
                 path = os.path.join(dirpath, filename)
 
                 if filename.endswith(".npy") and path not in keep:
-
                     unused.append(path)
 
     if not unused:
-
         return
 
     if PRUNE_UNUSED_SPECTRA and prune_allowed:
@@ -1789,20 +2048,19 @@ def report_unused_spectra(ctx, prune_allowed):
         for path in unused:
 
             try:
-
                 os.remove(path)
-
             except OSError:
-
                 pass
 
-        print(f"Pruned {len(unused)} unused cached spectrum file(s).")
+        print(
+            f"Pruned {len(unused)} unused cached spectrum file(s)."
+        )
 
     else:
 
         print(
-            f"NOTE: {len(unused)} cached spectrum file(s) are not used by "
-            "the current file set (PRUNE_UNUSED_SPECTRA=True to delete)."
+            f"NOTE: {len(unused)} cached spectrum file(s) are not used "
+            "by the current file set."
         )
 
 
@@ -1819,6 +2077,22 @@ def main():
     print()
     print("Modes to run: " + ", ".join(modes))
 
+    # W2を実行する場合だけNumbaを要求する。
+    if any(parse_wasserstein_mode(m)[0] == 2 for m in modes):
+
+        if njit is None:
+
+            raise RuntimeError(
+                "L2 / lbL2 require Numba. Install it with:\n"
+                "  python -m pip install numba"
+            )
+
+        set_num_threads(W2_NUMBA_THREADS)
+
+        print(
+            f"Numba W2 threads: {W2_NUMBA_THREADS}"
+        )
+
     ctx = prepare_inputs(modes)
 
     results = []
@@ -1826,8 +2100,9 @@ def main():
 
     if len(modes) == 1:
 
-        # 単一モードのときは、エラーはそのまま送出する(トレースバックを見やすくするため)
-        results.append(run_mode(ctx, modes[0]))
+        results.append(
+            run_mode(ctx, modes[0])
+        )
 
     else:
 
@@ -1835,47 +2110,69 @@ def main():
 
             try:
 
-                results.append(run_mode(ctx, mode))
+                results.append(
+                    run_mode(ctx, mode)
+                )
 
             except Exception as e:
 
-                import traceback
-
                 print()
-                print(f"!!! Mode {mode} FAILED: {type(e).__name__}: {e}")
+                print(
+                    f"!!! Mode {mode} FAILED: "
+                    f"{type(e).__name__}: {e}"
+                )
+
                 traceback.print_exc()
 
                 failures.append((mode, e))
 
-    report_unused_spectra(ctx, prune_allowed=not failures)
+    report_unused_spectra(
+        ctx,
+        prune_allowed=not failures
+    )
 
     print()
     print("=" * 60)
-    print("Completed." if not failures else "Finished WITH FAILURES.")
+    print(
+        "Completed."
+        if not failures
+        else "Finished WITH FAILURES."
+    )
     print("=" * 60)
+
     print(f"Files                 : {ctx['N']}")
     print(f"Spectrum bins         : {ctx['L']}")
 
     for r in results:
 
         print(
-            f"  {r['mode']:<5} OK    reused {r['reused_pairs']:>9}  "
-            f"new {r['new_pairs']:>9}  {r['elapsed'] / 60:6.1f} min  {r['out_dir']}"
+            f"  {r['mode']:<5} OK    "
+            f"reused {r['reused_pairs']:>9}  "
+            f"new {r['new_pairs']:>9}  "
+            f"{r['elapsed'] / 60:6.1f} min  "
+            f"{r['out_dir']}"
         )
 
     for mode, e in failures:
 
-        print(f"  {mode:<5} FAILED {type(e).__name__}: {e}")
+        print(
+            f"  {mode:<5} FAILED "
+            f"{type(e).__name__}: {e}"
+        )
 
     print(f"Spectra cache         : {spectra_dir()}")
-    print(f"Elapsed (total)       : {(time.time() - started) / 60:.1f} min")
+    print(
+        f"Elapsed (total)       : "
+        f"{(time.time() - started) / 60:.1f} min"
+    )
+
     print()
 
     if failures:
 
         print(
-            "Re-run the script: finished modes are reused as they are, and "
-            "failed modes resume from their saved progress."
+            "Re-run the script: finished modes are reused, "
+            "and failed modes resume from their saved progress."
         )
 
         sys.exit(1)

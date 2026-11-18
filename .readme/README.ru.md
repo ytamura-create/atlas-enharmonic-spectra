@@ -98,14 +98,14 @@ git clone \
 
 ```text
 fl012_C5.wav
-altofl018_conc-Cis5_writ-Fis5.wav
+altofl018_reale-Cis5_scrit-Fis5.wav
 basstrb045_F4_ovt-06_pos-I.wav
 ```
 
 В зависимости от инструмента имя файла может содержать следующую информацию:
 
-- Звучащая высота (`conc-*`).
-- Нотная запись высоты (`writ-*`).
+- Звучащая высота (`reale-*`; *suono reale*).
+- Нотная запись высоты (`scrit-*`; *suono scritto*).
 - Номер обертона (`ovt-*`).
 - Позиция или аппликатура (`pos-*`).
 - Тип сурдины (`mute-*`).

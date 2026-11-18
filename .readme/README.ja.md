@@ -102,14 +102,14 @@ git clone \
 
 ```text
 fl012_C5.wav
-altofl018_conc-Cis5_writ-Fis5.wav
+altofl018_reale-Cis5_scrit-Fis5.wav
 basstrb045_F4_ovt-06_pos-I.wav
 ```
 
 楽器に応じて、ファイル名には以下の情報が含まれます。
 
-- 実音 (`conc-*`)
-- 記譜音 (`writ-*`)
+- 実音 (`reale-*`; *suono reale*)
+- 記音 (`scrit-*`; *suono scritto*)
 - 倍音番号 (`ovt-*`)
 - ポジション・運指 (`pos-*`)
 - ミュート種別 (`mute-*`)

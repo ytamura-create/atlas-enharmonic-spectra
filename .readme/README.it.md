@@ -100,14 +100,14 @@ Esempi:
 
 ```text
 fl012_C5.wav
-altofl018_conc-Cis5_writ-Fis5.wav
+altofl018_reale-Cis5_scrit-Fis5.wav
 basstrb045_F4_ovt-06_pos-I.wav
 ```
 
 A seconda dello strumento, il nome del file può includere le seguenti informazioni:
 
-- Altezza reale (`conc-*`)
-- Altezza scritta in partitura (`writ-*`)
+- Altezza reale (`reale-*`)
+- Altezza scritta in partitura (`scrit-*`)
 - Numero dell'armonico (`ovt-*`)
 - Posizione o diteggiatura (`pos-*`)
 - Tipo di sordina (`mute-*`)

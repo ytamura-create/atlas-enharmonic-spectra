@@ -73,14 +73,14 @@ Beispiele:
 
 ```text
 fl012_C5.wav
-altofl018_conc-Cis5_writ-Fis5.wav
+altofl018_reale-Cis5_scrit-Fis5.wav
 basstrb045_F4_ovt-06_pos-I.wav
 ```
 
 Je nach Instrument können Dateinamen folgende Informationen enthalten:
 
-- klingende Tonhöhe (`conc-*`)
-- notierte Tonhöhe (`writ-*`)
+- klingende Tonhöhe (`reale-*`; *suono reale*)
+- notierte Tonhöhe (`scrit-*`; *suono scritto*)
 - Obertonnummer (`ovt-*`)
 - Position oder Griff (`pos-*`)
 - Dämpfertyp (`mute-*`)
