@@ -34,9 +34,9 @@ Il est conçu comme un outil pratique destiné à la composition, à l'orchestra
 
 ## ✨ Caractéristiques
 
-- **43 catégories d'instruments** (bois, cuivres, cordes, signaux de référence, etc. ; extension continue)
+- **47 catégories d'instruments** (bois, cuivres, cordes, signaux de référence, etc. ; extension continue)
 
-- **2 655 enregistrements WAV** (sons tenus chromatiques ; extension continue)
+- **2 929 enregistrements WAV** (sons tenus chromatiques ; extension continue)
 
   - Fréquence d'échantillonnage : $f_{\text s}=96\ \mathrm{kHz}$
 
