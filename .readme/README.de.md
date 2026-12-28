@@ -28,9 +28,9 @@ Es dient als praktisches Hilfsmittel für Komposition, Instrumentation, Aufführ
 
 ## ✨ Merkmale
 
-- **47 Instrumentenkategorien** (Holzbläser, Blechbläser, Streicher, Referenzsignale u.a.; fortlaufend erweitert)
+- **50 Instrumentenkategorien** (Holzbläser, Blechbläser, Streicher, Referenzsignale u.a.; fortlaufend erweitert)
 
-- **2.929 WAV-Aufnahmen** (chromatische Langtöne; fortlaufend erweitert)
+- **3.185 WAV-Aufnahmen** (chromatische Langtöne; fortlaufend erweitert)
 
   - Abtastrate: $f_{\text s}=96\ \mathrm{kHz}$
 
