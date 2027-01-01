@@ -70,6 +70,7 @@ TARGET_DIRS = [
     "ci",
     "ci-zuleger",
     "cl-inEs",
+    "cl-inEs_alternativefingerings",
     "cl-inB",
     "cl-inA",
     "basscl",

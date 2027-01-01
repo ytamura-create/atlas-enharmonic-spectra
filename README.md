@@ -28,9 +28,9 @@ It is intended as a practical resource for composition, orchestration, performan
 
 ## ✨ Features
 
-- **50 instrument categories** (woodwinds, brass, strings, reference signals, and more; continuously expanding)
+- **70 instrument categories** (woodwinds, brass, strings, reference signals, and more; continuously expanding)
 
-- **3,185 WAV recordings** (chromatic long tones; continuously expanding)
+- **3,779 WAV recordings** (chromatic long tones; continuously expanding)
 
   - Sampling rate: $f_{\text s}=96\ \mathrm{kHz}$
   - Number of samples: $N=2^{20}$

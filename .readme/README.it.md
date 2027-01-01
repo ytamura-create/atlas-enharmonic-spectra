@@ -36,8 +36,8 @@ Oltre a registrazioni standardizzate che coprono l'intera estensione pratica dei
 
 ## ✨ Caratteristiche
 
-- **50 categorie di strumenti** (legni, ottoni, archi, segnali di riferimento e altro; il dataset verrà ampliato progressivamente).
-- **3185 registrazioni WAV** di note lunghe cromatiche (il dataset verrà ampliato progressivamente).
+- **70 categorie di strumenti** (legni, ottoni, archi, segnali di riferimento e altro; il dataset verrà ampliato progressivamente).
+- **3779 registrazioni WAV** di note lunghe cromatiche (il dataset verrà ampliato progressivamente).
   - Frequenza di campionamento: $f_{\text s}=96\ \mathrm{kHz}$.
   - Numero di campioni: $N=2^{20}$.
   - Di conseguenza, la durata dei dati è uniformata a $N/f_{\text s}=10.922666\ldots\ \mathrm{sec}$.
